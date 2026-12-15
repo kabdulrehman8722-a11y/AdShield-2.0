@@ -16,14 +16,13 @@ import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-/**
- * Minimal IPv4 DNS-only local VPN.
- * It routes only packets addressed to the virtual DNS server (10.77.0.2)
- * into the VPN. Other device traffic is not routed through this service.
- */
 class AdShieldVpnService : VpnService() {
-    @Volatile private var tunnel: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var tunnel: ParcelFileDescriptor? = null
+
     private val running = AtomicBoolean(false)
+
     private val blockedDomains = setOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adservice.google.com", "adnxs.com", "adform.net", "advertising.com",
@@ -36,18 +35,31 @@ class AdShieldVpnService : VpnService() {
     )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+
         if (intent?.action == ACTION_STOP) {
             stopFiltering()
+            publishStatus(STATUS_DISCONNECTED)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
+
         startForeground(NOTIFICATION_ID, buildNotification())
-        if (running.compareAndSet(false, true)) startTunnel()
+
+        if (running.compareAndSet(false, true)) {
+            publishStatus(STATUS_STARTING)
+            startTunnel()
+        } else if (tunnel != null) {
+            publishStatus(STATUS_CONNECTED)
+        }
+
         return START_STICKY
     }
 
     private fun startTunnel() {
         thread(name = "AdShield-DNS") {
+            var errorMessage: String? = null
+
             try {
                 val builder = Builder()
                     .setSession("AdShield DNS protection")
@@ -56,26 +68,50 @@ class AdShieldVpnService : VpnService() {
                     .addDnsServer("10.77.0.2")
                     .addRoute("10.77.0.2", 32)
 
-                tunnel = builder.establish()
-                val pfd = tunnel ?: throw IllegalStateException("Could not establish VPN")
-                val input = FileInputStream(pfd.fileDescriptor)
-                val output = FileOutputStream(pfd.fileDescriptor)
+                val establishedTunnel = builder.establish()
+                    ?: throw IllegalStateException("Android could not establish the VPN tunnel")
+
+                tunnel = establishedTunnel
+
+                // Report Connected only after establish() succeeds.
+                publishStatus(STATUS_CONNECTED)
+
+                val input = FileInputStream(establishedTunnel.fileDescriptor)
+                val output = FileOutputStream(establishedTunnel.fileDescriptor)
                 val buffer = ByteArray(32767)
 
                 while (running.get()) {
                     val length = input.read(buffer)
-                    if (length <= 0) continue
+
+                    if (length <= 0) {
+                        break
+                    }
+
                     val packet = buffer.copyOf(length)
                     val response = processIpv4DnsPacket(packet) ?: continue
+
                     output.write(response)
                     output.flush()
                 }
-            } catch (_: Exception) {
-                // VPN permission revoked, tunnel closed, or device/network error.
+
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "VPN service failed to start"
             } finally {
                 running.set(false)
-                try { tunnel?.close() } catch (_: Exception) {}
+
+                try {
+                    tunnel?.close()
+                } catch (_: Exception) {
+                }
+
                 tunnel = null
+
+                if (errorMessage != null) {
+                    publishStatus(STATUS_ERROR, errorMessage)
+                } else {
+                    publishStatus(STATUS_DISCONNECTED)
+                }
+
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -84,28 +120,43 @@ class AdShieldVpnService : VpnService() {
 
     private fun processIpv4DnsPacket(packet: ByteArray): ByteArray? {
         if (packet.size < 28) return null
+
         val version = (packet[0].toInt() ushr 4) and 0x0F
         if (version != 4) return null
+
         val ihl = (packet[0].toInt() and 0x0F) * 4
         if (ihl < 20 || packet.size < ihl + 8) return null
-        if ((packet[9].toInt() and 0xFF) != 17) return null // UDP only
+
+        if ((packet[9].toInt() and 0xFF) != 17) return null
 
         val destIp = packet.copyOfRange(16, 20)
         if (!destIp.contentEquals(byteArrayOf(10, 77, 0, 2))) return null
+
         val udpOffset = ihl
         val sourcePort = u16(packet, udpOffset)
         val destPort = u16(packet, udpOffset + 2)
+
         if (destPort != 53) return null
+
         val udpLength = u16(packet, udpOffset + 4)
         if (udpLength < 8 || udpOffset + udpLength > packet.size) return null
+
         val dns = packet.copyOfRange(udpOffset + 8, udpOffset + udpLength)
         if (dns.size < 12) return null
 
         val domain = readQuestionName(dns) ?: return null
-        val blocked = blockedDomains.any { domain == it || domain.endsWith(".$it") }
+        val blocked = blockedDomains.any {
+            domain == it || domain.endsWith(".$it")
+        }
 
-        val dnsResponse = if (blocked) makeNxDomain(dns) else forwardDns(dns) ?: return null
+        val dnsResponse = if (blocked) {
+            makeNxDomain(dns)
+        } else {
+            forwardDns(dns) ?: return null
+        }
+
         val sourceIp = packet.copyOfRange(12, 16)
+
         return buildIpv4UdpResponse(
             sourceIp = byteArrayOf(10, 77, 0, 2),
             destinationIp = sourceIp,
@@ -118,53 +169,79 @@ class AdShieldVpnService : VpnService() {
     private fun readQuestionName(dns: ByteArray): String? {
         var p = 12
         val labels = mutableListOf<String>()
+
         while (p < dns.size) {
             val size = dns[p++].toInt() and 0xFF
+
             if (size == 0) break
-            if ((size and 0xC0) != 0 || size > 63 || p + size > dns.size) return null
+            if ((size and 0xC0) != 0 || size > 63 || p + size > dns.size) {
+                return null
+            }
+
             labels.add(String(dns, p, size, Charsets.US_ASCII).lowercase())
             p += size
         }
+
         if (labels.isEmpty() || p + 4 > dns.size) return null
+
         return labels.joinToString(".")
     }
 
     private fun makeNxDomain(query: ByteArray): ByteArray {
         val qEnd = findQuestionEnd(query) ?: return query
         val out = query.copyOfRange(0, qEnd)
-        // QR=1, opcode copied, RD copied, RA=1, RCODE=3 (NXDOMAIN)
+
         out[2] = ((query[2].toInt() and 0x01) or 0x80).toByte()
         out[3] = ((query[3].toInt() and 0xF0) or 0x80 or 0x03).toByte()
-        out[6] = 0; out[7] = 0
-        out[8] = 0; out[9] = 0
-        out[10] = 0; out[11] = 0
+
+        out[6] = 0
+        out[7] = 0
+        out[8] = 0
+        out[9] = 0
+        out[10] = 0
+        out[11] = 0
+
         return out
     }
 
     private fun findQuestionEnd(dns: ByteArray): Int? {
         if (dns.size < 17) return null
+
         var p = 12
+
         while (p < dns.size) {
             val n = dns[p++].toInt() and 0xFF
+
             if (n == 0) break
             if ((n and 0xC0) != 0 || p + n > dns.size) return null
+
             p += n
         }
+
         return if (p + 4 <= dns.size) p + 4 else null
     }
 
     private fun forwardDns(query: ByteArray): ByteArray? {
         var socket: DatagramSocket? = null
+
         return try {
             socket = DatagramSocket()
-            if (!protect(socket)) return null
+
+            if (!protect(socket)) {
+                throw IllegalStateException("Could not protect DNS socket")
+            }
+
             socket.soTimeout = 3500
+
             val upstream = InetAddress.getByName("1.1.1.1")
             socket.send(DatagramPacket(query, query.size, upstream, 53))
+
             val response = ByteArray(4096)
             val reply = DatagramPacket(response, response.size)
+
             socket.receive(reply)
             response.copyOf(reply.length)
+
         } catch (_: Exception) {
             null
         } finally {
@@ -173,67 +250,118 @@ class AdShieldVpnService : VpnService() {
     }
 
     private fun buildIpv4UdpResponse(
-        sourceIp: ByteArray, destinationIp: ByteArray,
-        sourcePort: Int, destinationPort: Int, payload: ByteArray
+        sourceIp: ByteArray,
+        destinationIp: ByteArray,
+        sourcePort: Int,
+        destinationPort: Int,
+        payload: ByteArray
     ): ByteArray {
         val udpLength = 8 + payload.size
         val totalLength = 20 + udpLength
         val out = ByteArray(totalLength)
+
         out[0] = 0x45
         out[1] = 0
         put16(out, 2, totalLength)
         put16(out, 4, 0)
-        put16(out, 6, 0x4000) // don't fragment
+        put16(out, 6, 0x4000)
+
         out[8] = 64
         out[9] = 17
+
         System.arraycopy(sourceIp, 0, out, 12, 4)
         System.arraycopy(destinationIp, 0, out, 16, 4)
+
         put16(out, 10, checksum(out, 0, 20))
         put16(out, 20, sourcePort)
         put16(out, 22, destinationPort)
         put16(out, 24, udpLength)
-        put16(out, 26, 0) // UDP checksum may be zero for IPv4
+        put16(out, 26, 0)
+
         System.arraycopy(payload, 0, out, 28, payload.size)
+
         return out
     }
 
     private fun checksum(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0L
         var i = offset
+
         while (i < offset + length) {
             val hi = (data[i].toInt() and 0xFF) shl 8
-            val lo = if (i + 1 < offset + length) data[i + 1].toInt() and 0xFF else 0
+            val lo = if (i + 1 < offset + length) {
+                data[i + 1].toInt() and 0xFF
+            } else {
+                0
+            }
+
             sum += (hi or lo).toLong()
             i += 2
         }
-        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFF) + (sum ushr 16)
+
+        while ((sum ushr 16) != 0L) {
+            sum = (sum and 0xFFFF) + (sum ushr 16)
+        }
+
         return sum.inv().toInt() and 0xFFFF
     }
 
-    private fun u16(b: ByteArray, p: Int) =
-        ((b[p].toInt() and 0xFF) shl 8) or (b[p + 1].toInt() and 0xFF)
+    private fun u16(b: ByteArray, p: Int): Int {
+        return ((b[p].toInt() and 0xFF) shl 8) or
+            (b[p + 1].toInt() and 0xFF)
+    }
 
     private fun put16(b: ByteArray, p: Int, value: Int) {
         b[p] = (value ushr 8).toByte()
         b[p + 1] = value.toByte()
     }
 
+    private fun publishStatus(state: String, message: String = "") {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_STATUS, state)
+            .putString(KEY_ERROR, message)
+            .apply()
+
+        val statusIntent = Intent(ACTION_STATUS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_STATUS, state)
+            putExtra(EXTRA_ERROR, message)
+        }
+
+        sendBroadcast(statusIntent)
+    }
+
     private fun buildNotification(): Notification {
         val channelId = "adshield_vpn"
+
         if (Build.VERSION.SDK_INT >= 26) {
-            val channel = NotificationChannel(channelId, "AdShield protection", NotificationManager.IMPORTANCE_LOW)
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            val channel = NotificationChannel(
+                channelId,
+                "AdShield protection",
+                NotificationManager.IMPORTANCE_LOW
+            )
+
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(channel)
         }
+
         val pending = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val builder: Notification.Builder = if (Build.VERSION.SDK_INT >= 26) {
+
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, channelId)
         } else {
-            legacyNotificationBuilder()
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
         }
-        return builder.setContentTitle("AdShield is active")
+
+        return builder
+            .setContentTitle("AdShield is active")
             .setContentText("Filtering known advertising domains")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(pending)
@@ -241,24 +369,46 @@ class AdShieldVpnService : VpnService() {
             .build()
     }
 
-    @Suppress("DEPRECATION")
-    private fun legacyNotificationBuilder(): Notification.Builder = Notification.Builder(this)
-
     private fun stopFiltering() {
         running.set(false)
-        try { tunnel?.close() } catch (_: Exception) {}
+
+        try {
+            tunnel?.close()
+        } catch (_: Exception) {
+        }
+
         tunnel = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onDestroy() {
+        val wasActive = running.get() || tunnel != null
+
         stopFiltering()
+
+        if (wasActive) {
+            publishStatus(STATUS_DISCONNECTED)
+        }
+
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_START = "com.example.adshield.START"
         const val ACTION_STOP = "com.example.adshield.STOP"
+        const val ACTION_STATUS = "com.example.adshield.STATUS"
+
+        const val EXTRA_STATUS = "status"
+        const val EXTRA_ERROR = "error"
+
+        const val STATUS_STARTING = "Starting"
+        const val STATUS_CONNECTED = "Connected"
+        const val STATUS_DISCONNECTED = "Disconnected"
+        const val STATUS_ERROR = "Error"
+
+        const val PREFS_NAME = "adshield_prefs"
+        const val KEY_STATUS = "vpn_status"
+        const val KEY_ERROR = "vpn_error"
+
         private const val NOTIFICATION_ID = 77
     }
 }
