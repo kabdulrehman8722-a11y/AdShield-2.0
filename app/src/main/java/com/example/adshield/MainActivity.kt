@@ -37,7 +37,7 @@ class MainActivity : Activity() {
                     AdShieldVpnService.EXTRA_ERROR
                 ) ?: ""
 
-                showStatus(state, error)
+                if (state != AdShieldVpnService.STATUS_BLOCKLIST) showStatus(state, error)
                 refreshDashboard()
             }
         }
@@ -108,7 +108,7 @@ class MainActivity : Activity() {
         }
 
         val info = TextView(this).apply {
-            text = "AdShield filters known advertising and tracking domains using local DNS filtering. It cannot guarantee that every advertisement or website redirect will be blocked."
+            text = "AdShield filters known ad and tracker domains through DNS. DNS over TCP and encrypted DNS (Chrome Secure DNS) can bypass this filter. For Chrome, open Settings > Privacy and security > Use Secure DNS and turn it off or select your current service provider. This cannot block every JavaScript redirect, first-party ad, or video ad."
             textSize = 14f
             setPadding(0, 24, 0, 0)
         }
@@ -197,6 +197,7 @@ class MainActivity : Activity() {
         val blocked = prefs.getLong(AdShieldVpnService.KEY_BLOCKED_QUERIES, 0L)
         val recent = prefs.getString(AdShieldVpnService.KEY_RECENT_BLOCKED, null)
         val updated = DomainBlocklist(this).lastUpdatedMillis()
+        val listState = prefs.getString(AdShieldVpnService.KEY_BLOCKLIST_STATUS, "Not checked") ?: "Not checked"
         totalQueriesText.text = "DNS queries processed: $total"
         blockedQueriesText.text = "Known ad/tracker domains blocked: $blocked"
         recentBlockedText.text = "Most recent blocked domain: ${recent ?: "None yet"}"
@@ -205,7 +206,7 @@ class MainActivity : Activity() {
         } else {
             "Not downloaded yet (built-in list active)"
         }
-        blocklistText.text = "Blocklist last updated: $updateLabel"
+        blocklistText.text = "Blocklist: $listState\\nLast successful update: $updateLabel"
     }
 
     private fun startProtection() {
