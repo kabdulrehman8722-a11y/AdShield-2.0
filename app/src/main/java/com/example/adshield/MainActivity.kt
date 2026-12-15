@@ -13,11 +13,18 @@ import android.graphics.Typeface
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var errorText: TextView
+    private lateinit var totalQueriesText: TextView
+    private lateinit var blockedQueriesText: TextView
+    private lateinit var recentBlockedText: TextView
+    private lateinit var blocklistText: TextView
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -31,6 +38,7 @@ class MainActivity : Activity() {
                 ) ?: ""
 
                 showStatus(state, error)
+                refreshDashboard()
             }
         }
     }
@@ -59,6 +67,11 @@ class MainActivity : Activity() {
         errorText = TextView(this).apply {
             textSize = 13f
         }
+
+        totalQueriesText = TextView(this).apply { textSize = 16f; setPadding(0, 20, 0, 4) }
+        blockedQueriesText = TextView(this).apply { textSize = 16f; setPadding(0, 4, 0, 4) }
+        recentBlockedText = TextView(this).apply { textSize = 14f; setPadding(0, 4, 0, 4) }
+        blocklistText = TextView(this).apply { textSize = 14f; setPadding(0, 4, 0, 12) }
 
         val start = Button(this).apply {
             text = "Start protection"
@@ -103,6 +116,10 @@ class MainActivity : Activity() {
         layout.addView(title)
         layout.addView(status)
         layout.addView(errorText)
+        layout.addView(totalQueriesText)
+        layout.addView(blockedQueriesText)
+        layout.addView(recentBlockedText)
+        layout.addView(blocklistText)
         layout.addView(start)
         layout.addView(stop)
         layout.addView(info)
@@ -142,6 +159,7 @@ class MainActivity : Activity() {
         ) ?: ""
 
         showStatus(savedStatus, savedError)
+        refreshDashboard()
     }
 
     override fun onStop() {
@@ -171,6 +189,23 @@ class MainActivity : Activity() {
                 )
             }
         }
+    }
+
+    private fun refreshDashboard() {
+        val prefs = getSharedPreferences(AdShieldVpnService.PREFS_NAME, MODE_PRIVATE)
+        val total = prefs.getLong(AdShieldVpnService.KEY_TOTAL_QUERIES, 0L)
+        val blocked = prefs.getLong(AdShieldVpnService.KEY_BLOCKED_QUERIES, 0L)
+        val recent = prefs.getString(AdShieldVpnService.KEY_RECENT_BLOCKED, null)
+        val updated = DomainBlocklist(this).lastUpdatedMillis()
+        totalQueriesText.text = "DNS queries processed: $total"
+        blockedQueriesText.text = "Known ad/tracker domains blocked: $blocked"
+        recentBlockedText.text = "Most recent blocked domain: ${recent ?: "None yet"}"
+        val updateLabel = if (updated > 0L) {
+            SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(updated))
+        } else {
+            "Not downloaded yet (built-in list active)"
+        }
+        blocklistText.text = "Blocklist last updated: $updateLabel"
     }
 
     private fun startProtection() {
