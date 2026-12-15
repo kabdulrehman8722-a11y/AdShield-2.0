@@ -13,10 +13,10 @@ class DomainBlocklist(context: Context) {
     private val prefs = context.getSharedPreferences("adshield_blocklists", Context.MODE_PRIVATE)
 
     @Volatile
-    private var blocked: Set<String> = loadStored().ifEmpty { BUILT_IN }
+    private var allowed: Set<String> = emptySet()
 
     @Volatile
-    private var allowed: Set<String> = emptySet()
+    private var blocked: Set<String> = loadStored().ifEmpty { BUILT_IN }
 
     fun isBlocked(rawDomain: String): Boolean {
         val domain = normalize(rawDomain) ?: return false
