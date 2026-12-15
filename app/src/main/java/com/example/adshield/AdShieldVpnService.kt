@@ -48,7 +48,19 @@ class AdShieldVpnService : VpnService() {
     }
 
     private fun startTunnel() {
-        thread(name = "AdShield-Blocklist-Update") { domainBlocklist.update() }
+        thread(name = "AdShield-Blocklist-Update") {
+            val updated = domainBlocklist.update()
+            val state = when {
+                updated -> "Updated"
+                domainBlocklist.lastUpdatedMillis() > 0L -> "Update failed; using saved list"
+                else -> "Update failed; using built-in list"
+            }
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(KEY_BLOCKLIST_STATUS, state).apply()
+            sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName)
+                .putExtra(EXTRA_STATUS, STATUS_BLOCKLIST)
+                .putExtra(EXTRA_ERROR, state))
+        }
         thread(name = "AdShield-DNS") {
             var errorMessage: String? = null
 
@@ -149,11 +161,7 @@ class AdShieldVpnService : VpnService() {
         val blocked = domainBlocklist.isBlocked(domain)
         recordDnsQuery(domain, blocked)
 
-        val dnsResponse = if (blocked) {
-            makeNxDomain(dns)
-        } else {
-            forwardDns(dns) ?: return null
-        }
+        val dnsResponse = if (blocked) makeNxDomain(dns) else forwardDns(dns) ?: makeServFail(dns)
 
         val sourceIp = packet.copyOfRange(12, 16)
 
@@ -190,7 +198,7 @@ class AdShieldVpnService : VpnService() {
         val domain = readQuestionName(dns) ?: return null
         val blocked = domainBlocklist.isBlocked(domain)
         recordDnsQuery(domain, blocked)
-        val dnsResponse = if (blocked) makeNxDomain(dns) else forwardDns(dns) ?: return null
+        val dnsResponse = if (blocked) makeNxDomain(dns) else forwardDns(dns) ?: makeServFail(dns)
 
         return buildIpv6UdpResponse(
             sourceIp = virtualDns,
@@ -283,6 +291,15 @@ class AdShieldVpnService : VpnService() {
         out[10] = 0
         out[11] = 0
 
+        return out
+    }
+
+    private fun makeServFail(query: ByteArray): ByteArray {
+        val qEnd = findQuestionEnd(query) ?: return query
+        val out = query.copyOfRange(0, qEnd)
+        out[2] = ((query[2].toInt() and 0x01) or 0x80).toByte()
+        out[3] = ((query[3].toInt() and 0xF0) or 0x80 or 0x02).toByte()
+        for (i in 6..11) out[i] = 0
         return out
     }
 
@@ -493,6 +510,8 @@ class AdShieldVpnService : VpnService() {
         const val KEY_TOTAL_QUERIES = "total_dns_queries"
         const val KEY_BLOCKED_QUERIES = "blocked_dns_queries"
         const val KEY_RECENT_BLOCKED = "recent_blocked_domain"
+        const val KEY_BLOCKLIST_STATUS = "blocklist_status"
+        const val STATUS_BLOCKLIST = "BlocklistUpdate"
 
         private const val NOTIFICATION_ID = 77
     }
