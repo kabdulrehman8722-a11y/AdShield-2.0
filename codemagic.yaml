@@ -1,4 +1,3 @@
-
 workflows:
   adshield-android:
     name: AdShield 2.0 Android APK
@@ -8,13 +7,15 @@ workflows:
     scripts:
       - name: Set Android SDK location
         script: |
+          set -euo pipefail
           echo "sdk.dir=$ANDROID_SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
 
-            - name: Build AdShield debug APK
+      - name: Install Gradle and build debug APK
         script: |
-          curl -L https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
-          unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.9/bin/gradle assembleDebug
+          set -euo pipefail
+          curl --fail --location --retry 3 https://services.gradle.org/distributions/gradle-8.9-bin.zip --output /tmp/gradle-8.9-bin.zip
+          unzip -q /tmp/gradle-8.9-bin.zip -d /tmp
+          /tmp/gradle-8.9/bin/gradle --no-daemon clean assembleDebug
 
     artifacts:
-      - app/build/outputs/**/*.apk
+      - app/build/outputs/apk/debug/*.apk
