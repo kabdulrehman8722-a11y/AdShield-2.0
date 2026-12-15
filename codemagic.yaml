@@ -10,10 +10,11 @@ workflows:
         script: |
           echo "sdk.dir=$ANDROID_SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
 
-      - name: Build AdShield debug APK
+            - name: Build AdShield debug APK
         script: |
-          chmod +x ./gradlew
-          ./gradlew assembleDebug
+          curl -L https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+          /tmp/gradle-8.9/bin/gradle assembleDebug
 
     artifacts:
       - app/build/outputs/**/*.apk
