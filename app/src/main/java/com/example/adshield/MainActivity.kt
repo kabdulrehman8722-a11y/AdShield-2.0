@@ -206,7 +206,7 @@ class MainActivity : Activity() {
         } else {
             "Not downloaded yet (built-in list active)"
         }
-        blocklistText.text = "Blocklist: $listState\\nLast successful update: $updateLabel"
+        blocklistText.text = "Blocklist: $listState\nLast successful update: $updateLabel"
     }
 
     private fun startProtection() {
