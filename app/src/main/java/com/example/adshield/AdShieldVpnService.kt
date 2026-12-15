@@ -59,6 +59,9 @@ class AdShieldVpnService : VpnService() {
                     .addAddress("10.77.0.1", 32)
                     .addDnsServer("10.77.0.2")
                     .addRoute("10.77.0.2", 32)
+                    .addAddress("fd77:77::1", 128)
+                    .addDnsServer("fd77:77::2")
+                    .addRoute("fd77:77::2", 128)
 
                 val establishedTunnel = builder.establish()
                     ?: throw IllegalStateException("Android could not establish the VPN tunnel")
@@ -80,7 +83,11 @@ class AdShieldVpnService : VpnService() {
                     }
 
                     val packet = buffer.copyOf(length)
-                    val response = processIpv4DnsPacket(packet) ?: continue
+                    val response = when ((packet[0].toInt() ushr 4) and 0x0F) {
+                        4 -> processIpv4DnsPacket(packet)
+                        6 -> processIpv6DnsPacket(packet)
+                        else -> null
+                    } ?: continue
 
                     output.write(response)
                     output.flush()
@@ -140,6 +147,7 @@ class AdShieldVpnService : VpnService() {
 
         val domain = readQuestionName(dns) ?: return null
         val blocked = domainBlocklist.isBlocked(domain)
+        recordDnsQuery(domain, blocked)
 
         val dnsResponse = if (blocked) {
             makeNxDomain(dns)
@@ -156,6 +164,88 @@ class AdShieldVpnService : VpnService() {
             destinationPort = sourcePort,
             payload = dnsResponse
         )
+    }
+
+
+    /**
+     * IPv6 UDP/53 support. IPv6 extension headers and TCP DNS are intentionally
+     * not intercepted; packets using those transports are ignored.
+     */
+    private fun processIpv6DnsPacket(packet: ByteArray): ByteArray? {
+        if (packet.size < 48 || ((packet[0].toInt() ushr 4) and 0x0F) != 6) return null
+        if ((packet[6].toInt() and 0xFF) != 17) return null // UDP only; no extension headers
+        val destination = packet.copyOfRange(24, 40)
+        val virtualDns = InetAddress.getByName("fd77:77::2").address
+        if (!destination.contentEquals(virtualDns)) return null
+
+        val udpOffset = 40
+        val sourcePort = u16(packet, udpOffset)
+        val destinationPort = u16(packet, udpOffset + 2)
+        if (destinationPort != 53) return null
+        val udpLength = u16(packet, udpOffset + 4)
+        if (udpLength < 20 || udpOffset + udpLength > packet.size) return null
+        val dns = packet.copyOfRange(udpOffset + 8, udpOffset + udpLength)
+        if (dns.size < 12) return null
+
+        val domain = readQuestionName(dns) ?: return null
+        val blocked = domainBlocklist.isBlocked(domain)
+        recordDnsQuery(domain, blocked)
+        val dnsResponse = if (blocked) makeNxDomain(dns) else forwardDns(dns) ?: return null
+
+        return buildIpv6UdpResponse(
+            sourceIp = virtualDns,
+            destinationIp = packet.copyOfRange(8, 24),
+            sourcePort = 53,
+            destinationPort = sourcePort,
+            payload = dnsResponse
+        )
+    }
+
+    private fun buildIpv6UdpResponse(
+        sourceIp: ByteArray,
+        destinationIp: ByteArray,
+        sourcePort: Int,
+        destinationPort: Int,
+        payload: ByteArray
+    ): ByteArray {
+        val udpLength = 8 + payload.size
+        val out = ByteArray(40 + udpLength)
+        out[0] = 0x60
+        put16(out, 4, udpLength)
+        out[6] = 17
+        out[7] = 64
+        System.arraycopy(sourceIp, 0, out, 8, 16)
+        System.arraycopy(destinationIp, 0, out, 24, 16)
+        put16(out, 40, sourcePort)
+        put16(out, 42, destinationPort)
+        put16(out, 44, udpLength)
+        put16(out, 46, 0)
+        System.arraycopy(payload, 0, out, 48, payload.size)
+
+        // UDP checksum is mandatory for IPv6 and includes the IPv6 pseudo-header.
+        val pseudo = ByteArray(40 + udpLength)
+        System.arraycopy(sourceIp, 0, pseudo, 0, 16)
+        System.arraycopy(destinationIp, 0, pseudo, 16, 16)
+        pseudo[32] = (udpLength ushr 24).toByte()
+        pseudo[33] = (udpLength ushr 16).toByte()
+        pseudo[34] = (udpLength ushr 8).toByte()
+        pseudo[35] = udpLength.toByte()
+        pseudo[39] = 17
+        System.arraycopy(out, 40, pseudo, 40, udpLength)
+        var udpChecksum = checksum(pseudo, 0, pseudo.size)
+        if (udpChecksum == 0) udpChecksum = 0xFFFF
+        put16(out, 46, udpChecksum)
+        return out
+    }
+
+    private fun recordDnsQuery(domain: String, blocked: Boolean) {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val editor = prefs.edit().putLong(KEY_TOTAL_QUERIES, prefs.getLong(KEY_TOTAL_QUERIES, 0L) + 1)
+        if (blocked) {
+            editor.putLong(KEY_BLOCKED_QUERIES, prefs.getLong(KEY_BLOCKED_QUERIES, 0L) + 1)
+                .putString(KEY_RECENT_BLOCKED, domain)
+        }
+        editor.apply()
     }
 
     private fun readQuestionName(dns: ByteArray): String? {
@@ -400,6 +490,9 @@ class AdShieldVpnService : VpnService() {
         const val PREFS_NAME = "adshield_prefs"
         const val KEY_STATUS = "vpn_status"
         const val KEY_ERROR = "vpn_error"
+        const val KEY_TOTAL_QUERIES = "total_dns_queries"
+        const val KEY_BLOCKED_QUERIES = "blocked_dns_queries"
+        const val KEY_RECENT_BLOCKED = "recent_blocked_domain"
 
         private const val NOTIFICATION_ID = 77
     }
