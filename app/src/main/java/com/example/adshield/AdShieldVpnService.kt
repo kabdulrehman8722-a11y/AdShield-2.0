@@ -23,16 +23,7 @@ class AdShieldVpnService : VpnService() {
 
     private val running = AtomicBoolean(false)
 
-    private val blockedDomains = setOf(
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
-        "adservice.google.com", "adnxs.com", "adform.net", "advertising.com",
-        "taboola.com", "outbrain.com", "popads.net", "popcash.net",
-        "propellerads.com", "exoclick.com", "trafficjunky.net", "juicyads.com",
-        "onclickads.net", "onclickalgo.com", "adsterra.com", "richads.com",
-        "hilltopads.com", "monetag.com", "admaven.com", "bidvertiser.com",
-        "zedo.com", "criteo.com", "rubiconproject.com", "openx.net",
-        "pubmatic.com", "smartadserver.com", "33across.com"
-    )
+    private val domainBlocklist by lazy { DomainBlocklist(this) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
 
@@ -57,6 +48,7 @@ class AdShieldVpnService : VpnService() {
     }
 
     private fun startTunnel() {
+        thread(name = "AdShield-Blocklist-Update") { domainBlocklist.update() }
         thread(name = "AdShield-DNS") {
             var errorMessage: String? = null
 
@@ -147,9 +139,7 @@ class AdShieldVpnService : VpnService() {
         if (dns.size < 12) return null
 
         val domain = readQuestionName(dns) ?: return null
-        val blocked = blockedDomains.any {
-            domain == it || domain.endsWith(".$it")
-        }
+        val blocked = domainBlocklist.isBlocked(domain)
 
         val dnsResponse = if (blocked) {
             makeNxDomain(dns)
