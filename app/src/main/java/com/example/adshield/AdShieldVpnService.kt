@@ -95,8 +95,10 @@ class AdShieldVpnService : VpnService() {
                 }
 
             } catch (e: Exception) {
-                errorMessage = e.message ?: "VPN service failed to start"
-            } finally {
+    if (running.get()) {
+        errorMessage = e.message ?: "VPN service failed to start"
+    }
+} finally {
                 running.set(false)
 
                 try {
