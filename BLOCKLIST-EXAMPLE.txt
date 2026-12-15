@@ -1,0 +1,5 @@
+# Example domains only; the initial Kotlin list is in AdShieldVpnService.kt
+doubleclick.net
+googlesyndication.com
+popads.net
+propellerads.com
