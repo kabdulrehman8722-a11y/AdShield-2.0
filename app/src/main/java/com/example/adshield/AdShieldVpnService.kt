@@ -91,7 +91,7 @@ class AdShieldVpnService : VpnService() {
                     val length = input.read(buffer)
 
                     if (length <= 0) {
-                        break
+                        throw IllegalStateException("VPN tunnel closed unexpectedly")
                     }
 
                     val packet = buffer.copyOf(length)
