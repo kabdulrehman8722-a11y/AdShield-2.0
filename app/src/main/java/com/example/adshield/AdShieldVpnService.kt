@@ -23,6 +23,9 @@ class AdShieldVpnService : VpnService() {
 
     private val running = AtomicBoolean(false)
 
+    @Volatile
+    private var terminationReason: String? = null
+
     private val domainBlocklist by lazy { DomainBlocklist(this) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -38,6 +41,7 @@ class AdShieldVpnService : VpnService() {
         startForeground(NOTIFICATION_ID, buildNotification())
 
         if (running.compareAndSet(false, true)) {
+            terminationReason = null
             publishStatus(STATUS_STARTING)
             startTunnel()
         } else if (tunnel != null) {
@@ -119,8 +123,9 @@ class AdShieldVpnService : VpnService() {
 
                 tunnel = null
 
-                if (errorMessage != null) {
-                    publishStatus(STATUS_ERROR, errorMessage)
+                val finalError = errorMessage ?: terminationReason
+                if (finalError != null) {
+                    publishStatus(STATUS_ERROR, finalError)
                 } else {
                     publishStatus(STATUS_DISCONNECTED)
                 }
@@ -498,6 +503,22 @@ class AdShieldVpnService : VpnService() {
         }
 
         tunnel = null
+    }
+
+    override fun onRevoke() {
+        // Android calls this when the system revokes this app's VPN connection.
+        // Preserve the reason so the packet-reader thread cannot overwrite it
+        // with a generic Disconnected status while the tunnel is being closed.
+        terminationReason = "Android revoked the AdShield VPN connection. Tap Start protection to try again."
+        running.set(false)
+        try {
+            tunnel?.close()
+        } catch (_: Exception) {
+        }
+        tunnel = null
+        publishStatus(STATUS_ERROR, terminationReason!!)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onDestroy() {
