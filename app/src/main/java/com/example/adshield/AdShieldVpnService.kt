@@ -320,32 +320,53 @@ class AdShieldVpnService : VpnService() {
         return if (p + 4 <= dns.size) p + 4 else null
     }
 
+    /**
+     * Forward DNS outside the VPN tunnel. Try more than one public resolver so
+     * a network that blocks or cannot reach one resolver does not break DNS.
+     * A response is accepted only when its transaction ID matches the query
+     * and it is marked as a DNS response.
+     */
     private fun forwardDns(query: ByteArray): ByteArray? {
-        var socket: DatagramSocket? = null
+        if (query.size < 12) return null
 
-        return try {
-            socket = DatagramSocket()
+        val resolverAddresses = arrayOf("1.1.1.1", "8.8.8.8", "9.9.9.9")
 
-            if (!protect(socket)) {
-                throw IllegalStateException("Could not protect DNS socket")
+        for (resolverAddress in resolverAddresses) {
+            var socket: DatagramSocket? = null
+
+            try {
+                socket = DatagramSocket()
+
+                // Exclude this socket from the VPN before connecting/sending.
+                if (!protect(socket)) continue
+
+                socket.soTimeout = 1200
+                val upstream = InetAddress.getByName(resolverAddress)
+                socket.connect(upstream, 53)
+                socket.send(DatagramPacket(query, query.size))
+
+                val response = ByteArray(4096)
+                val reply = DatagramPacket(response, response.size)
+                socket.receive(reply)
+
+                if (reply.length < 12) continue
+
+                val received = response.copyOf(reply.length)
+                val sameTransaction =
+                    received[0] == query[0] && received[1] == query[1]
+                val isDnsResponse = (received[2].toInt() and 0x80) != 0
+
+                if (sameTransaction && isDnsResponse) {
+                    return received
+                }
+            } catch (_: Exception) {
+                // Try the next resolver; do not leave the VPN in a half-started state.
+            } finally {
+                socket?.close()
             }
-
-            socket.soTimeout = 3500
-
-            val upstream = InetAddress.getByName("1.1.1.1")
-            socket.send(DatagramPacket(query, query.size, upstream, 53))
-
-            val response = ByteArray(4096)
-            val reply = DatagramPacket(response, response.size)
-
-            socket.receive(reply)
-            response.copyOf(reply.length)
-
-        } catch (_: Exception) {
-            null
-        } finally {
-            socket?.close()
         }
+
+        return null
     }
 
     private fun buildIpv4UdpResponse(
